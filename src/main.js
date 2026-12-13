@@ -15,6 +15,7 @@ import { sha256 } from '@noble/hashes/sha256';
 import { hkdf } from '@noble/hashes/hkdf';
 import { argon2idAsync } from '@noble/hashes/argon2';
 import QRCode from 'qrcode';
+import jsQR from 'jsqr';
 import { Capacitor } from '@capacitor/core';
 import { Filesystem, Directory } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
@@ -2419,23 +2420,22 @@ function bindEvents() {
     const identityPayload = compactForLink
       ? { ...state.identity, avatarDataUrl: undefined, bannerDataUrl: undefined }
       : state.identity;
-    const encB = encryptXChaCha(key, utf8ToBytes(JSON.stringify({
+    const plain = utf8ToBytes(JSON.stringify({
       identity: identityPayload,
       circles: Array.from(state.circles.values()),
       contacts: Array.from(state.peers.values()).filter(p => p.isContact),
       following: Array.from(state.following),
       followers: Array.from(state.followers)
-    })), 'cipherpost-backup-v1');
-    return { format: 'cipherpost-backup-v1', kdf: 'argon2id', kdfParams: { t: 2, m: 16384, p: 1 }, cipher: 'xchacha20-poly1305', salt: bytesToB64Url(salt), nonce: encB.nonce, ciphertext: encB.ct, exportedAt: new Date().toISOString() };
+    }));
+    const useZ = compactForLink && CAN_Z;
+    const encB = encryptXChaCha(key, useZ ? await deflateBytes(plain) : plain, 'cipherpost-backup-v1');
+    return { format: 'cipherpost-backup-v1', ...(useZ ? { z: 1 } : {}), kdf: 'argon2id', kdfParams: { t: 2, m: 16384, p: 1 }, cipher: 'xchacha20-poly1305', salt: bytesToB64Url(salt), nonce: encB.nonce, ciphertext: encB.ct, exportedAt: new Date().toISOString() };
   }
 
   async function applyRestoredBackupObject(obj, pass) {
     if (!obj || obj.format !== 'cipherpost-backup-v1') throw new Error('Invalid format');
     toast('Decrypting account bundle with Argon2id...', 'info');
-    const { t, m, p } = obj.kdfParams || { t: 2, m: 16384, p: 1 };
-    const key = await argon2idAsync(utf8ToBytes(pass), b64UrlToBytes(obj.salt), { t, m, p, dkLen: 32 });
-    const res = JSON.parse(bytesToUtf8(decryptXChaCha(key, obj.nonce, obj.ciphertext, 'cipherpost-backup-v1')));
-    if (!res.identity?.skEdHex || !res.identity?.skXHex || !res.identity?.skSecpHex) throw new Error('Incomplete backup');
+    const res = await decryptBackupObject(obj, pass);
     state.identity = res.identity; state.circles.clear(); state.following.clear(); state.followers.clear();
     (res.circles || []).forEach(c => state.circles.set(c.circleId, c));
     (res.contacts || []).forEach(c => upsertPeer(c, true));
@@ -2458,16 +2458,12 @@ function bindEvents() {
     $('link-device-output-box').classList.remove('hidden');
     const qrCanvas = $('link-device-qr-canvas');
     const qrNote = $('link-device-qr-note');
-    if (linkCode.length <= 1800) {
-      qrCanvas.classList.remove('hidden');
-      qrNote.textContent = 'Scan the QR code or paste this encrypted code into Settings on your other device.';
-      QRCode.toCanvas(qrCanvas, linkCode, { width: 132, margin: 1 }, (err) => {
-        if (err) { qrCanvas.classList.add('hidden'); qrNote.textContent = 'Link code generated — copy and paste into Settings on your other device.'; }
-      });
-    } else {
-      qrCanvas.classList.add('hidden');
-      qrNote.textContent = 'Account bundle exceeds QR density — use Copy Code or Download .json instead.';
-    }
+    qrCanvas.classList.remove('hidden');
+    showAnimatedQr(qrCanvas, linkCode, (i, n) => {
+      qrNote.textContent = n > 1
+        ? `On your new device choose Link device → Scan QR and point it at this code (it cycles through ${n} frames, frame ${i}/${n}). Or copy the code below.`
+        : 'On your new device choose Link device → Scan QR and point it at this code. Or copy the code below.';
+    });
     toast('Encrypted Link Device Code generated', 'ok');
   };
 
@@ -2490,6 +2486,16 @@ function bindEvents() {
     } catch (err) { toast('Save failed: ' + err.message, 'err'); }
   };
 
+  $('link-device-scan-btn').onclick = () => {
+    const box = $('link-device-scan-box');
+    if (!box.classList.contains('hidden')) { stopQrScan(); box.classList.add('hidden'); return; }
+    box.classList.remove('hidden');
+    $('link-device-scan-status').textContent = 'Point the camera at the QR code on your other device...';
+    startQrScan($('link-device-scan-video'),
+      (g, t) => { $('link-device-scan-status').textContent = `Reading QR code... ${g}/${t}`; },
+      (code) => { box.classList.add('hidden'); $('link-device-restore-code').value = code; toast('QR code scanned. Enter the passphrase and tap Link Device.', 'ok'); $('link-device-restore-passphrase').focus(); },
+      (msg) => { $('link-device-scan-status').textContent = msg; });
+  };
   $('link-device-restore-form').onsubmit = async (e) => {
     e.preventDefault();
     const raw = $('link-device-restore-code').value.trim();
@@ -2517,11 +2523,94 @@ function bindEvents() {
   };
 }
 
+/* --- COMPRESSION + MULTI-FRAME QR (link a device by scanning) --- */
+const CAN_Z = typeof CompressionStream !== 'undefined' && typeof DecompressionStream !== 'undefined';
+async function pipeBytes(stream, bytes) {
+  const w = stream.writable.getWriter();
+  w.write(bytes); w.close();
+  return new Uint8Array(await new Response(stream.readable).arrayBuffer());
+}
+const deflateBytes = (b) => pipeBytes(new CompressionStream('deflate-raw'), b);
+const inflateBytes = (b) => pipeBytes(new DecompressionStream('deflate-raw'), b);
+
+const QR_CHUNK = 300;
+let qrAnimTimer = null;
+function stopQrAnimation() { clearInterval(qrAnimTimer); qrAnimTimer = null; }
+// A code that does not fit one QR is shown as a looping sequence of QR frames: CPQ1:<id>:<index>:<total>:<data>
+function showAnimatedQr(canvas, code, onFrame) {
+  stopQrAnimation();
+  const id = bytesToHex(randomBytes(3));
+  const parts = [];
+  for (let i = 0; i < code.length; i += QR_CHUNK) parts.push(code.slice(i, i + QR_CHUNK));
+  const frames = parts.map((p, i) => `CPQ1:${id}:${i}:${parts.length}:${p}`);
+  let n = 0;
+  const draw = () => {
+    const i = n++ % frames.length;
+    QRCode.toCanvas(canvas, frames[i], { width: 260, margin: 2, errorCorrectionLevel: 'M' }, () => {});
+    onFrame?.(i + 1, frames.length);
+  };
+  draw();
+  if (frames.length > 1) qrAnimTimer = setInterval(draw, 650);
+}
+
+let qrScan = null;
+function stopQrScan() {
+  if (!qrScan) return;
+  qrScan.stopped = true;
+  cancelAnimationFrame(qrScan.raf);
+  qrScan.stream?.getTracks().forEach(t => t.stop());
+  if (qrScan.video) qrScan.video.srcObject = null;
+  qrScan = null;
+}
+// Opens the camera and reads (animated) QR codes until a full link code is assembled.
+async function startQrScan(video, onProgress, onDone, onError) {
+  stopQrScan();
+  if (!navigator.mediaDevices?.getUserMedia) { onError('Camera is not available here. Paste the Link Code instead.'); return; }
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false }); }
+  catch { onError('Camera permission denied. Allow the camera, or paste the Link Code instead.'); return; }
+  const s = qrScan = { stopped: false, stream, video, raf: 0, id: null, total: 0, got: new Map() };
+  video.srcObject = stream;
+  video.setAttribute('playsinline', 'true');
+  try { await video.play(); } catch {}
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const tick = () => {
+    if (s.stopped) return;
+    if (video.readyState >= 2 && video.videoWidth) {
+      const scale = Math.min(1, 720 / video.videoWidth);
+      canvas.width = Math.round(video.videoWidth * scale); canvas.height = Math.round(video.videoHeight * scale);
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const hit = jsQR(img.data, img.width, img.height, { inversionAttempts: 'attemptBoth' });
+      if (hit?.data) {
+        const d = hit.data;
+        if (d.startsWith('cipherpost:link:')) { stopQrScan(); onDone(d); return; }
+        const m = /^CPQ1:([0-9a-f]+):(\d+):(\d+):([\s\S]*)$/.exec(d);
+        if (m) {
+          const [, id, idx, total, data] = m;
+          if (s.id !== id) { s.id = id; s.total = Number(total); s.got.clear(); }
+          if (!s.got.has(Number(idx))) { s.got.set(Number(idx), data); onProgress(s.got.size, s.total); }
+          if (s.got.size === s.total) {
+            let code = '';
+            for (let i = 0; i < s.total; i++) code += s.got.get(i);
+            stopQrScan(); onDone(code); return;
+          }
+        }
+      }
+    }
+    s.raf = requestAnimationFrame(tick);
+  };
+  s.raf = requestAnimationFrame(tick);
+}
+
 async function decryptBackupObject(obj, pass) {
   if (!obj || obj.format !== 'cipherpost-backup-v1') throw new Error('Invalid format');
   const { t, m, p } = obj.kdfParams || { t: 2, m: 16384, p: 1 };
   const key = await argon2idAsync(utf8ToBytes(pass), b64UrlToBytes(obj.salt), { t, m, p, dkLen: 32 });
-  const res = JSON.parse(bytesToUtf8(decryptXChaCha(key, obj.nonce, obj.ciphertext, 'cipherpost-backup-v1')));
+  let plain = decryptXChaCha(key, obj.nonce, obj.ciphertext, 'cipherpost-backup-v1');
+  if (obj.z) plain = await inflateBytes(plain);
+  const res = JSON.parse(bytesToUtf8(plain));
   if (!res.identity?.skEdHex || !res.identity?.skXHex || !res.identity?.skSecpHex) throw new Error('Incomplete backup');
   return res;
 }
@@ -2539,6 +2628,7 @@ function setAuthError(msg) {
 }
 function setAuthTab(tab) {
   setAuthError('');
+  if (tab !== 'link') { stopQrScan(); $('auth-scan-box')?.classList.add('hidden'); $('auth-scan-btn')?.classList.remove('hidden'); }
   document.querySelectorAll('[data-auth-tab]').forEach(b => b.classList.toggle('active', b.dataset.authTab === tab));
   $('auth-login-form').classList.toggle('hidden', tab !== 'login');
   $('auth-create-form').classList.toggle('hidden', tab !== 'create');
@@ -2621,6 +2711,24 @@ function bindAuthEvents() {
     });
   };
 
+  const stopAuthScan = () => { stopQrScan(); $('auth-scan-box').classList.add('hidden'); $('auth-scan-btn').classList.remove('hidden'); };
+  $('auth-scan-btn').onclick = () => {
+    setAuthError('');
+    $('auth-scan-box').classList.remove('hidden'); $('auth-scan-btn').classList.add('hidden');
+    $('auth-scan-status').textContent = 'Opening camera...';
+    startQrScan($('auth-scan-video'),
+      (g, t) => { $('auth-scan-status').textContent = `Reading QR code... ${g}/${t}`; },
+      (code) => {
+        stopAuthScan();
+        $('auth-link-code').value = code;
+        $('auth-scan-done').classList.remove('hidden');
+        $('auth-link-pass').focus();
+      },
+      (msg) => { stopAuthScan(); setAuthError(msg); });
+    $('auth-scan-status').textContent = 'Point the camera at the QR code on your other device (Settings → Link Device).';
+  };
+  $('auth-scan-cancel').onclick = stopAuthScan;
+  $('auth-link-code').oninput = () => $('auth-scan-done').classList.add('hidden');
   $('auth-link-form').onsubmit = (e) => {
     e.preventDefault();
     withAuthBusy('auth-link-btn', 'Linking...', async () => {

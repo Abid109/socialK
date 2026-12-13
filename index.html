@@ -497,7 +497,14 @@
             </div>
 
             <form id="link-device-restore-form" class="pt-3 border-t border-hairline flex flex-col gap-2.5">
-              <div class="text-xs font-medium text-sub">Link From Another Device (Paste Link Code)</div>
+              <div class="flex items-center justify-between gap-2">
+                <div class="text-xs font-medium text-sub">Link From Another Device (Scan QR or Paste Link Code)</div>
+                <button id="link-device-scan-btn" type="button" class="btn-ghost px-3 py-1 rounded-full text-xs font-semibold whitespace-nowrap">Scan QR</button>
+              </div>
+              <div id="link-device-scan-box" class="hidden flex flex-col gap-2">
+                <video id="link-device-scan-video" playsinline muted class="w-full max-w-xs aspect-square object-cover rounded-2xl border border-hairline bg-black"></video>
+                <p id="link-device-scan-status" class="text-xs text-dim m-0"></p>
+              </div>
               <div class="flex flex-col sm:flex-row gap-2">
                 <input id="link-device-restore-code" type="text" required placeholder="cipherpost:link:..." class="input-field flex-1 min-w-0 rounded-xl px-3 py-2 text-xs font-mono-code" />
                 <input id="link-device-restore-passphrase" type="password" required placeholder="Passphrase" class="input-field sm:w-44 rounded-xl px-3 py-2 text-sm" />
@@ -922,8 +929,20 @@
         </form>
 
         <form id="auth-link-form" class="hidden flex flex-col gap-3">
-          <p class="text-xs text-dim m-0">Sign in to an existing account using a Link Code or encrypted backup file from your other device (Settings → Link Device &amp; Encrypted Backup).</p>
-          <input id="auth-link-code" type="text" placeholder="cipherpost:link:..." class="input-field w-full rounded-xl px-3.5 py-2.5 text-xs font-mono-code" />
+          <p class="text-xs text-dim m-0">Already have an account on another device? On that device open <b>Settings → Link Device &amp; Encrypted Backup</b>, generate a code, then scan its QR code here.</p>
+          <button id="auth-scan-btn" type="button" class="btn-primary w-full py-2.5 rounded-full text-sm font-bold flex items-center justify-center gap-2">
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 12h10"/></svg>
+            Scan QR code
+          </button>
+          <div id="auth-scan-box" class="hidden">
+            <div class="flex flex-col gap-2">
+              <video id="auth-scan-video" playsinline muted class="w-full aspect-square object-cover rounded-2xl border border-hairline bg-black"></video>
+              <p id="auth-scan-status" class="text-xs text-dim text-center m-0"></p>
+              <button id="auth-scan-cancel" type="button" class="btn-ghost w-full py-2 rounded-full text-xs font-semibold">Cancel</button>
+            </div>
+          </div>
+          <p id="auth-scan-done" class="hidden text-xs font-medium m-0" style="color:var(--ok)">QR code scanned. Enter the passphrase below to finish.</p>
+          <input id="auth-link-code" type="text" placeholder="...or paste the Link Code (cipherpost:link:...)" class="input-field w-full rounded-xl px-3.5 py-2.5 text-xs font-mono-code" />
           <input id="auth-link-file" type="file" accept=".json,application/json" class="input-field w-full rounded-xl px-2.5 py-1.5 text-xs file:mr-2 file:py-1 file:px-2.5 file:rounded file:border-0 file:text-xs file:font-medium" />
           <input id="auth-link-pass" type="password" autocomplete="current-password" required placeholder="Backup passphrase" class="input-field w-full rounded-xl px-3.5 py-2.5 text-sm" />
           <p class="text-[11px] text-dim m-0">This same passphrase will lock the account on this device.</p>

@@ -41,6 +41,9 @@ jobs:
         run: |
           npx cap add android
           npx capacitor-assets generate --android
+          # Camera access for scanning link-device QR codes
+          sed -i 's#<uses-permission android:name="android.permission.INTERNET" />#<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />#' android/app/src/main/AndroidManifest.xml
+          grep -q 'permission.CAMERA' android/app/src/main/AndroidManifest.xml
           npx cap sync android
           VERSION=$(node -p "require('./package.json').version")
           sed -i "s/versionCode [0-9]*/versionCode ${{ github.run_number }}/; s/versionName \"[^\"]*\"/versionName \"$VERSION\"/" android/app/build.gradle
